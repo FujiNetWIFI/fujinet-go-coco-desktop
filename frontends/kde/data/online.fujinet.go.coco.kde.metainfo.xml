@@ -52,6 +52,13 @@
   </developer>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.10.0" date="2026-12-05">
+      <description>
+        <p>
+          The built-in FujiNet now runs fujinet-firmware master instead of a temporary branch. It reads the disk formats through BlockMedia, accepts 4K cartridge images, refuses writes to a VDK mounted read-only, turns Nagle off on TCP connections and adds TLS:// sockets.
+        </p>
+      </description>
+    </release>
     <release version="0.9.0" date="2026-11-16">
       <description>
         <p>

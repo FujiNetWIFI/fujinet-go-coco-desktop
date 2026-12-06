@@ -41,12 +41,9 @@ set(XROAR_URL_FALLBACK
     "https://web.archive.org/web/2026id_/https://www.6809.org.uk/xroar/dl/xroar-${XROAR_VERSION}.tar.gz")
 set(XROAR_SHA256 "70270805ebd52c0b62237cc2f28b32b5c7df9764d10a7c7190de584cfc6e95af")
 
-# fujinet-firmware: PR #2247's head (0c9f00c16), fork branch boip-idle-wait =
-# master f703133d0 + the BoIP idle-wait fix (idle wakeups ~1000/s -> ~100/s).
-# The previous pin was 13465cdd0 (in master). TEMPORARY: the pin returns to
-# master when #2247 merges. The fork URL resolves the SHA.
-set(FUJINET_COMMIT "0c9f00c16dff62d2b3c6b08821322f50642594db")
-set(FUJINET_URL "https://github.com/tschak909/fujinet-firmware")
+# fujinet-firmware master (a60742caf).
+set(FUJINET_COMMIT "a60742cafd06fe3b90ac100dbafc1c032f644ee1")
+set(FUJINET_URL "https://github.com/FujiNetWIFI/fujinet-firmware")
 
 # coco_provide_dependency(NAME <n> PATH <p> SENTINEL <file> OVERRIDE <VAR>
 #                         RESULT <out>
