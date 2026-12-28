@@ -25,6 +25,7 @@
 #import <WebKit/WebKit.h>
 
 #import "DisplayView.h"
+#import "SettingsWindow.h"
 #import "controllers/ControllersWindow.h"
 #import "help/HelpWindow.h"
 #import "debugger/DebuggerWindow.h"
@@ -34,8 +35,6 @@
 
 /* How long a gamepad connect/disconnect message stays over the picture. */
 #define TOAST_SECONDS 4.0
-/* The most pads the Input page lists. */
-#define SETTINGS_PAD_ROWS 8
 
 static NSArray<UTType *> *typesForExtensions(NSArray<NSString *> *exts)
 {
@@ -48,7 +47,7 @@ static NSArray<UTType *> *typesForExtensions(NSArray<NSString *> *exts)
     return types;
 }
 
-@interface AppDelegate () <NSWindowDelegate, NSTabViewDelegate, WKUIDelegate>
+@interface AppDelegate () <NSWindowDelegate, WKUIDelegate>
 @end
 
 @implementation AppDelegate {
@@ -60,11 +59,9 @@ static NSArray<UTType *> *typesForExtensions(NSArray<NSString *> *exts)
     NSWindow *_logWindow;
     NSTextView *_logView;
     NSTimer *_logTimer;
-    NSWindow *_settingsWindow;
-    BOOL _sessionDirty;
-    NSTextField *_externalField;
+    CocoSettingsWindow *_settings;
+    BOOL _terminating;
     NSView *_noRoms;
-    NSMutableArray<NSTextField *> *_romStatus;
     NSString *_logShown;
 
     CocoControllersWindow *_controllers;
@@ -73,11 +70,6 @@ static NSArray<UTType *> *typesForExtensions(NSArray<NSString *> *exts)
     unsigned _toastGeneration;
     NSUInteger _toastSerial;
     BOOL _launched;
-
-    NSStackView *_padBox;                 /* the Input page's pad rows */
-    NSMutableArray<NSTextField *> *_padPorts;
-    NSTimer *_padTimer;
-    unsigned _padGeneration;
 }
 
 - (instancetype)initWithSession:(cocosession *)session
@@ -92,6 +84,7 @@ static NSArray<UTType *> *typesForExtensions(NSArray<NSString *> *exts)
 
 - (void)restartSession
 {
+    if (_terminating) return;
     cocosession_stop(_session);
     cocosession_start_opts opts;
     cocosession_default_opts(_session, &opts);
@@ -180,464 +173,34 @@ static NSArray<UTType *> *typesForExtensions(NSArray<NSString *> *exts)
     [_display setSmooth:cocosession_get_int(_session, "smooth_scaling", 0)];
 }
 
-/* ---- settings ----------------------------------------------------------------
- * Aspect ratio and smooth scaling apply live; FujiNet/Sound/Gamepads decide
- * what the session starts with, so -- like GNOME's Preferences dialog
- * (frontends/gnome/prefs.c), same keys and defaults, so a machine
- * configured in one frontend shows up the same in another -- those three
- * are collected while the window is open and applied in one restart when it
- * closes, mirroring ADAM's own Settings window
- * (fujinet-go-adam-desktop/frontends/macos/AppDelegate.m's showSettings:).
- * Machine/TV input/Artifact Colour/CPU are not duplicated here: they
- * already live in the main menu as live radio groups; ADAM's machine/
- * palette/expansion/joystick-mode/keypad rows have no CoCo equivalent at
- * all and are dropped rather than translated. */
-
-static NSArray<NSString *> *sessionSettingKeys(void)
-{
-    static NSArray<NSString *> *keys;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-      keys = @[ @"enable_fujinet", @"enable_audio", @"enable_gamepad",
-              @"fujinet_external", @"fujinet_external_addr" ];
-    });
-    return keys;
-}
-
-- (NSTextField *)sectionLabel:(NSString *)title
-{
-    NSTextField *label = [NSTextField labelWithString:title];
-    label.font = [NSFont boldSystemFontOfSize:NSFont.systemFontSize];
-    return label;
-}
-
-- (NSPopUpButton *)popUpForKey:(const char *)key
-                       fallback:(int)def
-                          items:(NSArray<NSString *> *)items
-{
-    NSPopUpButton *popup = [[NSPopUpButton alloc] init];
-    [popup addItemsWithTitles:items];
-    NSInteger current = cocosession_get_int(_session, key, def);
-    if (current < 0 || current >= (NSInteger)items.count)
-        current = def;
-    [popup selectItemAtIndex:current];
-    popup.identifier = @(key);
-    popup.target = self;
-    popup.action = @selector(settingChanged:);
-    return popup;
-}
-
-- (NSButton *)checkBoxForKey:(const char *)key fallback:(int)def
-{
-    NSButton *box = [NSButton checkboxWithTitle:@""
-                                         target:self
-                                         action:@selector(settingChanged:)];
-    box.state = cocosession_get_int(_session, key, def)
-                    ? NSControlStateValueOn
-                    : NSControlStateValueOff;
-    box.identifier = @(key);
-    return box;
-}
-
-- (void)settingChanged:(id)sender
-{
-    NSControl *control = sender;
-    NSString *key = control.identifier;
-    int value;
-
-    if ([control isKindOfClass:[NSPopUpButton class]])
-        value = (int)((NSPopUpButton *)control).indexOfSelectedItem;
-    else
-        value = ((NSButton *)control).state == NSControlStateValueOn ? 1 : 0;
-
-    if ([key isEqualToString:@"analog_joystick"]) {
-        /* live, and remembered by the core */
-        cocosession_set_analog(_session, value);
-        return;
-    }
-    cocosession_set_int(_session, key.UTF8String, value);
-    if ([key isEqualToString:@"fujinet_external"])
-        _externalField.enabled = value != 0;
-
-    if ([sessionSettingKeys() containsObject:key])
-        _sessionDirty = YES;
-    else
-        [self applyDisplaySettings];
-}
-
-/* The external-FujiNet address field: valid text (or none, meaning
- * 127.0.0.1:65504) is saved; anything else is shown in red and not saved. */
-- (void)externalAddrChanged:(id)sender
-{
-    NSTextField *field = sender;
-    NSString *text = [field.stringValue
-        stringByTrimmingCharactersInSet:NSCharacterSet
-                                            .whitespaceAndNewlineCharacterSet];
-    char host[64];
-    int port;
-    if (cocosession_parse_hostport(text.UTF8String, host, sizeof host,
-                                   &port) != 0) {
-        field.textColor = NSColor.systemRedColor;
-        return;
-    }
-    field.textColor = NSColor.controlTextColor;
-    cocosession_set_str(_session, "fujinet_external_addr", text.UTF8String);
-    _sessionDirty = YES;
-}
-
-/* One Settings page: the rows in a grid, an optional note under them, and the
- * page's Help button. */
-- (NSView *)settingsPage:(NSArray<NSArray<NSView *> *> *)rows
-                    note:(NSString *)note
-                 context:(NSString *)context
-{
-    NSGridView *grid = [NSGridView gridViewWithViews:rows];
-    grid.rowSpacing = 8;
-    grid.columnSpacing = 12;
-    [grid columnAtIndex:0].xPlacement = NSGridCellPlacementTrailing;
-
-    NSMutableArray<NSView *> *views = [NSMutableArray arrayWithObject:grid];
-    if (note.length) {
-        NSTextField *label = [NSTextField labelWithString:note];
-        label.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
-        label.textColor = NSColor.secondaryLabelColor;
-        [views addObject:label];
-    }
-    NSStackView *stack = [NSStackView stackViewWithViews:views];
-    stack.orientation = NSUserInterfaceLayoutOrientationVertical;
-    stack.alignment = NSLayoutAttributeLeading;
-    stack.spacing = 12;
-    stack.translatesAutoresizingMaskIntoConstraints = NO;
-
-    NSView *holder = [[NSView alloc] init];
-    [holder addSubview:stack];
-    [stack.leadingAnchor constraintEqualToAnchor:holder.leadingAnchor constant:16].active = YES;
-    [stack.topAnchor constraintEqualToAnchor:holder.topAnchor constant:16].active = YES;
-
-    NSButton *helpBtn = CocoHelpButton(context);
-    helpBtn.translatesAutoresizingMaskIntoConstraints = NO;
-    [holder addSubview:helpBtn];
-    [helpBtn.leadingAnchor constraintEqualToAnchor:holder.leadingAnchor constant:16].active = YES;
-    [helpBtn.bottomAnchor constraintEqualToAnchor:holder.bottomAnchor constant:-12].active = YES;
-    return holder;
-}
-
-/* The General page: the picture and the FujiNet. */
-- (NSView *)generalPage
-{
-    _externalField = [NSTextField textFieldWithString:@(
-        cocosession_get_str(_session, "fujinet_external_addr", ""))];
-    _externalField.placeholderString = @"127.0.0.1:65504";
-    _externalField.preferredMaxLayoutWidth = 240;
-    _externalField.enabled =
-        cocosession_get_int(_session, "fujinet_external", 0) != 0;
-    _externalField.target = self;
-    _externalField.action = @selector(externalAddrChanged:);
-    [_externalField.cell setSendsActionOnEndEditing:YES];
-
-    NSArray<NSArray<NSView *> *> *rows = @[
-        @[ [self sectionLabel:@"Display"], [NSTextField labelWithString:@""] ],
-        @[
-            [NSTextField labelWithString:@"Aspect ratio"],
-            [self popUpForKey:"aspect_mode"
-                     fallback:0
-                        items:@[
-                            @"TV (4:3)", @"Square pixels", @"Integer scale"
-                        ]]
-        ],
-        @[
-            [NSTextField labelWithString:@"Smooth scaling"],
-            [self checkBoxForKey:"smooth_scaling" fallback:0]
-        ],
-        @[ [self sectionLabel:@"FujiNet"], [NSTextField labelWithString:@""] ],
-        @[
-            [NSTextField labelWithString:@"FujiNet"],
-            [self checkBoxForKey:"enable_fujinet" fallback:1]
-        ],
-        @[
-            [NSTextField labelWithString:@"Use external FujiNet"],
-            [self checkBoxForKey:"fujinet_external" fallback:0]
-        ],
-        @[
-            [NSTextField labelWithString:@"Address:port"],
-            _externalField
-        ],
-        @[
-            [NSTextField labelWithString:@"Sound"],
-            [self checkBoxForKey:"enable_audio" fallback:1]
-        ],
-    ];
-    return [self settingsPage:rows
-                         note:@"Display options apply immediately. FujiNet options "
-                              @"take effect when this window is closed.\nAn external "
-                              @"FujiNet is reached at the address above."
-                      context:@"prefs/Machine"];
-}
-
-/* The Input page: gamepads on or off, the stick, the port of each pad, and the
- * way to the Controllers window, where the keys and buttons are mapped. */
-- (NSView *)inputPage
-{
-    NSButton *resetBtn = [NSButton buttonWithTitle:@"Reset Controls"
-                                            target:self
-                                            action:@selector(resetControls:)];
-    NSButton *openBtn = [NSButton buttonWithTitle:@"Open Controllers"
-                                           target:self
-                                           action:@selector(openControllers:)];
-    NSStackView *buttons = [NSStackView stackViewWithViews:@[ resetBtn, openBtn ]];
-    buttons.orientation = NSUserInterfaceLayoutOrientationHorizontal;
-    buttons.spacing = 8;
-
-    _padBox = [NSStackView stackViewWithViews:@[]];
-    _padBox.orientation = NSUserInterfaceLayoutOrientationVertical;
-    _padBox.alignment = NSLayoutAttributeLeading;
-    _padBox.spacing = 6;
-    [self rebuildPadRows];
-
-    NSArray<NSArray<NSView *> *> *rows = @[
-        @[ [self sectionLabel:@"Input"], [NSTextField labelWithString:@""] ],
-        @[
-            [NSTextField labelWithString:@"Gamepads"],
-            [self checkBoxForKey:"enable_gamepad" fallback:1]
-        ],
-        @[
-            [NSTextField labelWithString:@"Analog joystick"],
-            [self checkBoxForKey:"analog_joystick" fallback:1]
-        ],
-        @[ [NSTextField labelWithString:@"Pads"], _padBox ],
-        @[ [NSTextField labelWithString:@"Controls"], buttons ],
-    ];
-    return [self settingsPage:rows
-                         note:@"Analog joystick: a pad's left stick moves the joystick "
-                              @"in proportion; off, it is an eight-way switch.\nKeys and "
-                              @"gamepad buttons are mapped in the Controllers window "
-                              @"(View \u25B8 Controllers, Cmd+Shift+K). Gamepads on or off "
-                              @"takes effect when this window is closed."
-                      context:@"prefs/Input"];
-}
-
-/* The ROMs page: one row per item under its group, refreshed after an import. */
-- (NSView *)romsPage
-{
-    NSMutableArray<NSArray<NSView *> *> *all = [NSMutableArray array];
-    _romStatus = [NSMutableArray array];
-    const char *group = "";
-    for (int i = 0; i < cocosession_rom_item_count(); i++) {
-        const coco_rom_item *it = cocosession_rom_item(i);
-        if (strcmp(group, it->group) != 0) {
-            group = it->group;
-            NSTextField *g = [NSTextField
-                labelWithString:[NSString stringWithUTF8String:group]];
-            g.textColor = NSColor.secondaryLabelColor;
-            [all addObject:@[ g, [NSTextField labelWithString:@""] ]];
-        }
-        NSTextField *st = [NSTextField labelWithString:@""];
-        [_romStatus addObject:st];
-        [all addObject:@[
-            [NSTextField
-                labelWithString:[NSString stringWithUTF8String:it->name]],
-            st
-        ]];
-    }
-    NSButton *impFiles = [NSButton buttonWithTitle:@"Import…"
-                                            target:self
-                                            action:@selector(importBios:)];
-    NSButton *impFolder = [NSButton buttonWithTitle:@"Import a Folder…"
-                                             target:self
-                                             action:@selector(importBiosFromFolder:)];
-    NSStackView *impRow =
-        [NSStackView stackViewWithViews:@[ impFiles, impFolder ]];
-    impRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
-    impRow.spacing = 8;
-    [all addObject:@[ [NSTextField labelWithString:@""], impRow ]];
-    [self refreshRomRows];
-    return [self settingsPage:all note:nil context:@"prefs/ROMs"];
-}
-
-static NSString *const kSettingsContexts[] = {
-    @"prefs/Machine", @"prefs/Input", @"prefs/ROMs"
-};
+/* ---- settings (SettingsWindow.m) --------------------------------------------- */
 
 - (void)showSettings:(id)sender
 {
     (void)sender;
-    if (_settingsWindow) {
-        [self rebuildPadRows];
-        [self startPadTimer];
-        [_settingsWindow makeKeyAndOrderFront:nil];
-        return;
+    if (!_settings) {
+        __weak AppDelegate *weakSelf = self;
+        _settings = [[CocoSettingsWindow alloc] initWithSession:_session];
+        _settings.onDisplay = ^{ [weakSelf applyDisplaySettings]; };
+        _settings.onControls = ^(BOOL open) { [weakSelf controls:open]; };
+        _settings.onInput = ^{ [weakSelf refreshControllers]; };
+        _settings.onWebUI = ^{ [weakSelf showFujiNetConfig:nil]; };
+        _settings.onImport = ^(BOOL folder) { [weakSelf importBiosChoosingFolder:folder]; };
+        _settings.onRestart = ^{ [weakSelf restartSession]; };
     }
-
-    NSArray<NSArray *> *pages = @[
-        @[ @"General", [self generalPage] ],
-        @[ @"Input", [self inputPage] ],
-        @[ @"ROMs", [self romsPage] ],
-    ];
-    CGFloat wide = 0, high = 0;
-    NSTabView *tabs = [[NSTabView alloc] init];
-    for (NSArray *page in pages) {
-        NSView *holder = page[1];
-        [holder layoutSubtreeIfNeeded];
-        const NSSize fit = ((NSView *)holder.subviews.firstObject).fittingSize;
-        wide = MAX(wide, fit.width);
-        high = MAX(high, fit.height);
-        NSTabViewItem *item = [[NSTabViewItem alloc] initWithIdentifier:page[0]];
-        item.label = page[0];
-        item.view = holder;
-        [tabs addTabViewItem:item];
-    }
-    /* room for the tabs themselves, the margins and the Help button */
-    const NSSize size = NSMakeSize(MAX(wide + 56, 440), high + 100);
-    tabs.frame = NSMakeRect(0, 0, size.width, size.height);
-    tabs.delegate = self;
-    _settingsWindow = [[NSWindow alloc]
-        initWithContentRect:NSMakeRect(0, 0, size.width, size.height)
-                  styleMask:NSWindowStyleMaskTitled |
-                            NSWindowStyleMaskClosable |
-                            NSWindowStyleMaskMiniaturizable
-                    backing:NSBackingStoreBuffered
-                      defer:NO];
-    _settingsWindow.title = @"Settings";
-    _settingsWindow.releasedWhenClosed = NO;
-    _settingsWindow.delegate = self;
-    _settingsWindow.contentView = tabs;
-    CocoSetHelpContext(_settingsWindow, kSettingsContexts[0]);
-    [_settingsWindow center];
-    [self startPadTimer];
-    [_settingsWindow makeKeyAndOrderFront:nil];
+    [_settings show];
 }
 
-/* Command+? and the Help button follow the page showing. */
-- (void)tabView:(NSTabView *)tabView didSelectTabViewItem:(NSTabViewItem *)item
+/* The Settings window's Open Controllers and Reset Controls. */
+- (void)controls:(BOOL)open
 {
-    const NSInteger idx = [tabView indexOfTabViewItem:item];
-    if (idx >= 0 && idx < 3)
-        CocoSetHelpContext(_settingsWindow, kSettingsContexts[idx]);
-}
-
-/* ---- gamepads on the Input page ---------------------------------------------- */
-
-- (void)refreshPadPorts
-{
-    for (NSUInteger row = 0; row < _padPorts.count; row++) {
-        const int port = cocosession_gamepad_effective_port(_session, (int)row);
-        NSString *text = port == 0 ? @"drives the right joystick"
-                       : (port == 1 ? @"drives the left joystick" : @"drives nothing");
-        if (![_padPorts[row].stringValue isEqualToString:text])
-            _padPorts[row].stringValue = text;
-    }
-}
-
-/* One row per connected pad: its name, the joystick it is set to
- * (Automatic, Right, Left) and the one it drives now. Rebuilt when the
- * generation changes (a pad came or went). */
-- (void)rebuildPadRows
-{
-    for (NSView *row in [_padBox.arrangedSubviews copy]) {
-        [_padBox removeArrangedSubview:row];
-        [row removeFromSuperview];
-    }
-    _padPorts = [NSMutableArray array];
-    _padGeneration = cocosession_gamepad_generation(_session);
-    const int count = MIN(cocosession_gamepad_count(_session), SETTINGS_PAD_ROWS);
-    if (count <= 0) {
-        NSTextField *none = [NSTextField labelWithString:@"No gamepads connected"];
-        none.textColor = NSColor.secondaryLabelColor;
-        [_padBox addArrangedSubview:none];
-        return;
-    }
-    for (int idx = 0; idx < count; idx++) {
-        char name[128];
-        name[0] = '\0';
-        cocosession_gamepad_name(_session, idx, name, (int)sizeof name);
-        NSTextField *label = [NSTextField labelWithString:[NSString stringWithUTF8String:name]
-                                                      ?: @""];
-        label.lineBreakMode = NSLineBreakByTruncatingTail;
-        label.toolTip = label.stringValue;
-        [label.widthAnchor constraintEqualToConstant:200].active = YES;
-
-        NSPopUpButton *popup = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
-        [popup addItemsWithTitles:@[ @"Automatic", @"Right joystick", @"Left joystick" ]];
-        const int assign = cocosession_gamepad_assignment(_session, idx);
-        [popup selectItemAtIndex:(assign < 0 || assign > 1 ? 0 : assign + 1)];
-        popup.tag = idx;
-        popup.target = self;
-        popup.action = @selector(padAssignChanged:);
-
-        NSTextField *eff = [NSTextField labelWithString:@""];
-        eff.textColor = NSColor.secondaryLabelColor;
-        [_padPorts addObject:eff];
-
-        NSStackView *row = [NSStackView stackViewWithViews:@[ label, popup, eff ]];
-        row.orientation = NSUserInterfaceLayoutOrientationHorizontal;
-        row.spacing = 8;
-        [_padBox addArrangedSubview:row];
-    }
-    [self refreshPadPorts];
-}
-
-- (void)padAssignChanged:(NSPopUpButton *)sender
-{
-    const int sel = (int)sender.indexOfSelectedItem;
-    cocosession_gamepad_assign(_session, (int)sender.tag, sel <= 0 ? -1 : sel - 1);
-    [self refreshPadPorts];
-}
-
-/* Hot-plugged pads show up in the list while the window is open. */
-- (void)startPadTimer
-{
-    if (_padTimer) return;
-    __weak AppDelegate *weakSelf = self;
-    _padTimer = [NSTimer scheduledTimerWithTimeInterval:0.5
-                                                repeats:YES
-                                                  block:^(NSTimer *timer) {
-        (void)timer;
-        AppDelegate *strongSelf = weakSelf;
-        if (!strongSelf) return;
-        if (cocosession_gamepad_generation(strongSelf->_session) != strongSelf->_padGeneration)
-            [strongSelf rebuildPadRows];
-        else
-            [strongSelf refreshPadPorts];
-    }];
-    _padTimer.tolerance = 0.25;
-}
-
-- (void)resetControls:(id)sender
-{
-    (void)sender;
-    cocosession_bindings_reset(_session);
-    [_controllers refresh];
-}
-
-- (void)openControllers:(id)sender
-{
-    (void)sender;
-    if (![_controllers isVisible])
+    if (!open)
+        [_controllers refresh];
+    else if (![_controllers isVisible])
         [_controllers toggle];
 }
 
-- (void)refreshRomRows
-{
-    for (NSUInteger i = 0; i < _romStatus.count; i++)
-        _romStatus[i].stringValue =
-            cocosession_rom_item_available(_session, (int)i) ? @"Imported"
-                                                             : @"Not imported";
-}
-
-/* FujiNet options are collected while the window is open and applied in one
- * restart when it closes. */
-- (void)windowWillClose:(NSNotification *)note
-{
-    if (note.object == _settingsWindow) {
-        [_settingsWindow makeFirstResponder:nil]; /* commit a field edit */
-        [_padTimer invalidate];
-        _padTimer = nil;
-    }
-    if (note.object != _settingsWindow || !_sessionDirty)
-        return;
-    _sessionDirty = NO;
-    [self restartSession];
-}
+- (void)refreshControllers { [_controllers refresh]; }
 
 /* ---- actions ---------------------------------------------------------------- */
 
@@ -680,7 +243,7 @@ static NSString *const kSettingsContexts[] = {
             [log addObject:@(msg)];
     }
     [self startMachine];
-    [self refreshRomRows];
+    [_settings refreshRoms];
     if (log.count) {
         NSAlert *a = [[NSAlert alloc] init];
         a.messageText = imported ? @"BIOS Imported" : @"Nothing Imported";
@@ -1313,9 +876,9 @@ static NSString *const kSettingsContexts[] = {
 - (void)applicationWillTerminate:(NSNotification *)note
 {
     (void)note;
+    _terminating = YES;
     [_logTimer invalidate];
     [_sysactTimer invalidate];
-    [_padTimer invalidate];
     [_display stop];
     if (_activity) {
         [[NSProcessInfo processInfo] endActivity:_activity];

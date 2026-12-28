@@ -376,8 +376,8 @@ shared by every frontend of the app on the computer.
 
 <!-- only: macos -->
 
-On a Mac this window is called **Settings** (⌘,), and its three tabs are General
-(the Machine settings below), Input and ROMs.
+On a Mac this window is called **Settings** (⌘,), and has a pane for each of
+Display, Audio, Input, FujiNet and ROMs. The Machine settings are in the menus.
 
 <!-- end -->
 
@@ -395,6 +395,7 @@ three parts of this window.
 - **Display**: the television signal (setting `tv_input`).
 - **Artifact colour**: how the artifact colours are made (setting `ccr`).
 
+<!-- context: prefs/Display -->
 ## Window settings
 
 - **Aspect ratio**: *TV (4:3)*, *Square pixels* or *Integer scale* (setting
@@ -402,6 +403,7 @@ three parts of this window.
 - **Smooth scaling**: interpolate when the picture is scaled, instead of leaving
   the pixels sharp (setting `smooth_scaling`).
 
+<!-- context: prefs/FujiNet -->
 ## FujiNet settings
 
 - **FujiNet**: run the FujiNet runtime and serve it to the CoCo (setting
@@ -410,7 +412,12 @@ three parts of this window.
   `fujinet_external`).
 - **Address:port**: where to connect, for example `127.0.0.1:65504` (see
   [An external FujiNet](#an-external-fujinet); setting `fujinet_external_addr`).
-- **Sound**: open the system audio device (setting `enable_audio`).
+
+<!-- context: prefs/Audio -->
+## Sound settings
+
+- **Sound**: open the system audio device (setting `enable_audio`). On a Mac this
+  is **Enable audio** in the Audio pane.
 
 <!-- context: prefs/Input -->
 ## Input settings
